@@ -7,6 +7,7 @@
 """
 import sys
 import html
+import math
 import datetime
 from pathlib import Path
 from collections import Counter, defaultdict
@@ -220,77 +221,215 @@ def build(day):
             breaches.append((r["라인"], f"비가동사유 누락 ({r['로트번호']})", f"{dt:.0f}분, 사유 빈칸",
                              f"{c['비가동사유필수(분)']}분 이상이면 사유 필수"))
 
+    # --- 로트별 상세 (화면 표시용, 원본 값 그대로 + 파이썬 계산 달성률)
+    defect_by_lot = defaultdict(list)
+    for d in defect_all:
+        defect_by_lot[d["로트번호"]].append(d)
+    for r in prod:
+        plan, qty = num(r["계획량(톤)"]), num(r["생산량(톤)"])
+        r["_ach"] = qty / plan * 100 if (plan and plan > 0 and qty is not None) else None
+        q = insp.get(r["로트번호"])
+        r["_verdict"] = q["판정"] if q else None
+        r["_defects"] = defect_by_lot.get(r["로트번호"], [])
+
+    # --- 교대조·근무별 (합계 포함 행)
+    shift = {}
+    for r in included:
+        k = f"{r['교대조']} {r['근무']}"
+        s = shift.setdefault(k, {"plan": 0.0, "qty": 0.0, "rows": 0, "근무": r["근무"], "교대조": r["교대조"]})
+        s["plan"] += num(r["계획량(톤)"])
+        s["qty"] += num(r["생산량(톤)"])
+        s["rows"] += 1
+    for s in shift.values():
+        s["ach"] = pct(s["qty"], s["plan"])
+    shift = dict(sorted(shift.items(), key=lambda kv: (kv[1]["근무"] != "주간", kv[1]["교대조"])))
+
+    # --- 불량유형별 (불량률에 들어간 불량만)
+    dtype = {}
+    for d in defects:
+        t = dtype.setdefault(d["불량유형"], {"wt": 0.0, "n": 0, "lots": []})
+        t["wt"] += num(d["불량중량(톤)"])
+        t["n"] += 1
+        t["lots"].append(f"{d['로트번호']} {num(d['불량중량(톤)']):.2f}톤 ({d['조치']})")
+    dtype = dict(sorted(dtype.items(), key=lambda kv: -kv[1]["wt"]))
+
     return {"day": day, "lines": lines, "crit": crit, "prod": prod, "by_line": by_line,
-            "total": total, "breaches": breaches, "checks": checks}
+            "total": total, "breaches": breaches, "checks": checks, "shift": shift, "dtype": dtype}
 
 
 # ---------------------------------------------------------------- 그리기
+# 모든 수치와 SVG는 여기(파이썬)에서 만든다. 페이지의 JS는 보이기/숨기기·강조·툴팁만 한다.
 def f1(v, unit=""):
     return "—" if v is None else f"{v:,.1f}{unit}"
 
 
+def f2(v):
+    return "—" if v is None else f"{v:,.2f}"
+
+
 def e(s):
-    return html.escape(str(s))
+    return html.escape(str(s), quote=True)
 
 
-def bar_chart(title, key, lines, by_line, crit, crit_key, worse, unit="%"):
-    """라인별 막대 하나씩 (단일 계열). 기준선 점선, 이탈 막대는 상태색 + ⚠ 문구."""
-    W, H = 460, 250
-    ml, mr, mt, mb = 44, 16, 20, 46
+def _trim(v):
+    """24070.0 → 24,070 / 2.5 → 2.5"""
+    return f"{v:,.2f}".rstrip("0").rstrip(".")
+
+
+def nice_scale(vmax):
+    """축 최댓값과 눈금 간격 (눈금 6개 이하)."""
+    raw = max(vmax, 1e-9) * 1.08
+    mag = 10 ** math.floor(math.log10(raw))
+    for m in (0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10):
+        step = m * mag
+        if raw / step <= 6:
+            break
+    return math.ceil(raw / step - 1e-9) * step, step
+
+
+def svg_bars(items, unit, aria, ref_name=None, top=None, W=520, H=270):
+    """단일 계열 막대그래프.
+
+    items: dict(label, sub, value, ref, state(None|'bad'|'check'), tip, line)
+      - value None → '빈칸' 표시, top 을 넘는 값 → 막대를 잘라 '축 밖' 표시
+      - ref 는 막대 위 점선 기준 표시(목표·계획 등)
+      - line 이 있으면 클릭으로 라인을 고를 수 있는 막대가 된다
+    """
+    ml, mr, mt, mb = 48, 12, 30, (62 if any(i.get("sub") for i in items) else 46)
     pw, ph = W - ml - mr, H - mt - mb
-    vals = [by_line[ln][key] for ln in lines]
-    targets = [crit[ln][crit_key] for ln in lines]
-    vmax = max([v for v in vals if v is not None] + targets)
-    step = 20 if vmax > 40 else (2 if vmax <= 10 else 5)
-    top = (int(vmax / step) + 1) * step
-    y = lambda v: mt + ph - v / top * ph
-    out = [f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{e(title)}">']
-    t = 0
+    if top is None:
+        vals = [i["value"] for i in items if i["value"] is not None] + \
+               [i["ref"] for i in items if i.get("ref") is not None]
+        top, step = nice_scale(max(vals) if vals else 1)
+    else:
+        top, step = nice_scale(top / 1.08)
+    y = lambda v: mt + ph - min(v, top) / top * ph
+    o = [f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{e(aria)}">']
+    t = 0.0
     while t <= top + 1e-9:
-        out.append(f'<line class="grid" x1="{ml}" x2="{W - mr}" y1="{y(t):.1f}" y2="{y(t):.1f}"/>'
-                   f'<text class="axis" x="{ml - 6}" y="{y(t) + 4:.1f}" text-anchor="end">{t:g}</text>')
+        o.append(f'<line class="grid" x1="{ml}" x2="{W - mr}" y1="{y(t):.1f}" y2="{y(t):.1f}"/>'
+                 f'<text class="axis" x="{ml - 6}" y="{y(t) + 4:.1f}" text-anchor="end">{t:,.4g}</text>')
         t += step
-    slot = pw / len(lines)
-    bw = min(64, slot * 0.5)
-    for i, ln in enumerate(lines):
-        v, tg = vals[i], targets[i]
+    slot = pw / max(len(items), 1)
+    bw = min(56, slot * 0.56)
+    for i, it in enumerate(items):
+        v, ref, st = it["value"], it.get("ref"), it.get("state")
         cx = ml + slot * (i + 0.5)
-        bad = v is not None and worse(v, tg)
-        if v is not None:
-            h = max(v / top * ph, 0)
-            x0, y0, r = cx - bw / 2, y(v), min(4, h)
-            # 위쪽만 둥근 막대 (기준선에 붙은 아래쪽은 각지게)
-            out.append(
-                f'<g class="bar{" bad" if bad else ""}"><title>{e(ln)}: {v:.1f}{unit} (기준 {tg}{unit})</title>'
-                f'<path d="M{x0:.1f},{mt + ph:.1f} V{y0 + r:.1f} Q{x0:.1f},{y0:.1f} {x0 + r:.1f},{y0:.1f} '
-                f'H{x0 + bw - r:.1f} Q{x0 + bw:.1f},{y0:.1f} {x0 + bw:.1f},{y0 + r:.1f} V{mt + ph:.1f} Z"/>'
-                f'<rect class="hit" x="{cx - slot / 2:.1f}" y="{mt}" width="{slot:.1f}" height="{ph}"/></g>')
-            # 막대가 충분히 길면 라벨을 막대 안쪽 위에 넣어 기준선과 겹치지 않게 한다
-            inside = h > 34
-            out.append(f'<text class="val{" in" if inside else ""}" x="{cx:.1f}" '
-                       f'y="{(y0 + 18) if inside else (y0 - 6):.1f}" text-anchor="middle">'
-                       f'{"⚠ " if bad else ""}{v:.1f}{unit}</text>')
+        cls = "bar" + (f" {st}" if st else "") + (" pick" if it.get("line") else "")
+        attrs = f' data-tip="{e(it["tip"])}"'
+        if it.get("line"):
+            attrs += f' data-line="{e(it["line"])}" tabindex="0" role="button" aria-label="{e(it["line"])} 로트 상세 보기"'
+        o.append(f'<g class="{cls}"{attrs}><title>{e(it["tip"])}</title>')
+        o.append(f'<rect class="hit" x="{cx - slot / 2:.1f}" y="{mt}" width="{slot:.1f}" height="{ph}"/>')
+        # 막대가 좁으면 ⚠ 는 값 라벨이 아니라 x축 이름 앞에 붙인다
+        narrow = bw < 48
+        mark = "⚠ " if st and not narrow else ""
+        xmark = "⚠ " if st and narrow else ""
+        if v is None:
+            o.append(f'<rect class="empty" x="{cx - bw / 2:.1f}" y="{mt + ph - 24:.1f}" width="{bw:.1f}" height="24" rx="4"/>'
+                     f'<text class="val" x="{cx:.1f}" y="{mt + ph - 30:.1f}" text-anchor="middle">{mark}빈칸</text>')
         else:
-            out.append(f'<text class="val" x="{cx:.1f}" y="{mt + ph - 6:.1f}" text-anchor="middle">값 없음</text>')
-        # 라인별 기준선
-        out.append(f'<line class="target" x1="{cx - slot * 0.42:.1f}" x2="{cx + slot * 0.42:.1f}" '
-                   f'y1="{y(tg):.1f}" y2="{y(tg):.1f}"><title>{e(ln)} 기준 {tg}{unit}</title></line>')
-        out.append(f'<text class="axis" x="{cx:.1f}" y="{mt + ph + 18}" text-anchor="middle">{e(ln)}</text>')
-    out.append(f'<line class="base" x1="{ml}" x2="{W - mr}" y1="{mt + ph}" y2="{mt + ph}"/>')
-    out.append(f'<line class="target" x1="{ml}" x2="{ml + 22}" y1="{H - 10}" y2="{H - 10}"/>'
-               f'<text class="axis" x="{ml + 28}" y="{H - 6}">관리기준</text>'
-               f'<text class="axis" x="{ml + 100}" y="{H - 6}">⚠ = 기준 이탈</text>')
-    out.append("</svg>")
-    return "".join(out)
+            clipped = v > top
+            h = max(min(v, top) / top * ph, 0)
+            x0, y0, r = cx - bw / 2, y(v), min(4, h)
+            if h > 0:
+                o.append(f'<path d="M{x0:.1f},{mt + ph:.1f} V{y0 + r:.1f} Q{x0:.1f},{y0:.1f} {x0 + r:.1f},{y0:.1f} '
+                         f'H{x0 + bw - r:.1f} Q{x0 + bw:.1f},{y0:.1f} {x0 + bw:.1f},{y0 + r:.1f} V{mt + ph:.1f} Z"/>')
+            if clipped:  # 축을 벗어난 값: 막대 위쪽을 끊어서 표시
+                o.append(f'<path class="cut" d="M{x0 - 3:.1f},{mt + 16:.1f} l{bw / 2 + 3:.1f},-6 l{bw / 2 + 3:.1f},6 v6 '
+                         f'l-{bw / 2 + 3:.1f},-6 l-{bw / 2 + 3:.1f},6 Z"/>'
+                         f'<text class="val" x="{cx:.1f}" y="{mt - 10}" text-anchor="middle">{mark}{_trim(v)}{unit} 축 밖</text>')
+            else:
+                inside = h > 34
+                o.append(f'<text class="val{" in" if inside else ""}" x="{cx:.1f}" '
+                         f'y="{(y0 + 18) if inside else (y0 - 6):.1f}" text-anchor="middle">{mark}{v:,.1f}{unit}</text>')
+        if ref is not None:
+            o.append(f'<line class="target" x1="{cx - slot * 0.4:.1f}" x2="{cx + slot * 0.4:.1f}" '
+                     f'y1="{y(ref):.1f}" y2="{y(ref):.1f}"/>')
+        o.append(f'<text class="axis xl" x="{cx:.1f}" y="{mt + ph + 18}" text-anchor="middle">{xmark}{e(it["label"])}</text>')
+        if it.get("sub"):
+            o.append(f'<text class="axis" x="{cx:.1f}" y="{mt + ph + 34}" text-anchor="middle">{e(it["sub"])}</text>')
+        o.append("</g>")
+    o.append(f'<line class="base" x1="{ml}" x2="{W - mr}" y1="{mt + ph}" y2="{mt + ph}"/>')
+    lx = ml
+    if ref_name:
+        o.append(f'<line class="target" x1="{lx}" x2="{lx + 22}" y1="{H - 10}" y2="{H - 10}"/>'
+                 f'<text class="axis" x="{lx + 28}" y="{H - 6}">{e(ref_name)}</text>')
+        lx += 40 + len(ref_name) * 12
+    if any(i.get("state") == "bad" for i in items):
+        o.append(f'<rect class="lg bad" x="{lx}" y="{H - 16}" width="12" height="12" rx="2"/>'
+                 f'<text class="axis" x="{lx + 17}" y="{H - 6}">⚠ 기준 이탈</text>')
+        lx += 96
+    if any(i.get("state") == "check" for i in items):
+        o.append(f'<rect class="lg check" x="{lx}" y="{H - 16}" width="12" height="12" rx="2"/>'
+                 f'<text class="axis" x="{lx + 17}" y="{H - 6}">⚠ 데이터 확인 필요</text>')
+    o.append("</svg>")
+    return "".join(o)
+
+
+# 지표 탭: (키, 탭 이름, 단위, 관리기준 열, 이탈 판정, 기준 이름)
+METRICS = [
+    ("ach", "달성률", "%", "목표달성률(%)", lambda v, t: v < t, "목표"),
+    ("pass_rate", "합격률", "%", "목표합격률(%)", lambda v, t: v < t, "목표"),
+    ("defect_rate", "불량률", "%", "불량률관리한계(%)", lambda v, t: v > t, "관리한계"),
+    ("qty", "생산량", "톤", None, None, "계획량"),
+    ("downtime", "비가동", "분", None, None, None),
+]
+
+
+def metric_chart(key, name, unit, crit_key, worse, ref_name, lines, L, crit):
+    items = []
+    for ln in lines:
+        a = L[ln]
+        v = a[key]
+        ref = crit[ln][crit_key] if crit_key else (a["plan"] if key == "qty" else None)
+        bad = bool(worse and v is not None and worse(v, ref))
+        tip = [f"{ln} · {name} {f1(v)}{unit}"]
+        if crit_key:
+            tip.append(f"{ref_name} {ref}{unit}" + (" → ⚠ 기준 이탈" if bad else " → 기준 충족"))
+        tip.append(f"계획 {f2(a['plan'])}톤 / 생산 {f2(a['qty'])}톤 · 달성률 {f1(a['ach'])}%")
+        tip.append(f"합격 {a['pass']}/{a['insp']}로트 · 불량 {f2(a['defect_wt'])}톤 ({a['defect_n']}건)")
+        tip.append(f"비가동 {a['downtime']:,.0f}분")
+        tip.append("클릭하면 로트 상세")
+        items.append({"label": ln, "value": v, "ref": ref, "state": "bad" if bad else None,
+                      "tip": "\n".join(tip), "line": ln})
+    return svg_bars(items, unit, f"라인별 {name}", ref_name)
+
+
+def lot_chart(ln, rows):
+    items, normal = [], []
+    for r in rows:
+        qty, plan = num(r["생산량(톤)"]), num(r["계획량(톤)"])
+        if not r["_flags"] and qty is not None:
+            normal.append(qty)
+        if plan is not None:
+            normal.append(plan)
+        ach = r["_ach"]
+        tip = [f"{r['로트번호']} · {r['교대조']} {r['근무']} · {r['강종']}",
+               f"계획 {r['계획량(톤)']}톤 / 생산 {r['생산량(톤)'] if r['생산량(톤)'] is not None else '(빈칸)'}톤"
+               + (f" · 달성률 {ach:,.1f}%" if ach is not None else ""),
+               f"검사 판정 {r['_verdict'] or '기록 없음'}"]
+        for d in r["_defects"]:
+            tip.append(f"불량 {d['불량유형']} {d['불량중량(톤)']}톤 ({d['조치']})")
+        if r["비가동(분)"]:
+            tip.append(f"비가동 {r['비가동(분)']}분 · 사유 {r['비가동사유'] or '(빈칸)'}")
+        for f in r["_flags"]:
+            tip.append(f"⚠ 데이터 확인 필요: {f}")
+        if not r["_include"]:
+            tip.append("합계에서 제외된 행")
+        items.append({"label": r["로트번호"][-4:], "sub": f"{r['교대조']}·{r['근무']}", "value": qty,
+                      "ref": plan, "state": "check" if r["_flags"] else None, "tip": "\n".join(tip)})
+    top = max(normal) if normal else None
+    return svg_bars(items, "", f"{ln} 로트별 생산량", "계획량", top=top)
 
 
 CSS = """
 :root{color-scheme:light;--bg:#f6f6f4;--surface:#fff;--text:#191919;--text2:#666;--line:#e2e2de;
---grid:#ececea;--series:#257de0;--critical:#dc3c3d;--warn-bg:#fff4d6;--warn-ink:#7a4d00;--warn-bd:#f2a600;
---bad-bg:#fde8e8;--bad-ink:#a11d1e}
+--grid:#ececea;--series:#257de0;--critical:#dc3c3d;--warning:#fbb315;--warn-bg:#fff4d6;--warn-ink:#7a4d00;--warn-bd:#f2a600;
+--bad-bg:#fde8e8;--bad-ink:#a11d1e;--sel:#191919;--tip-bg:#191919;--tip-ink:#fff}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111;--surface:#191919;--text:#efefef;
 --text2:#9c9c9c;--line:#333;--grid:#2a2a2a;--series:#338ced;--warn-bg:#3a2c08;--warn-ink:#ffd27a;
---bad-bg:#3d1717;--bad-ink:#ff9b9b}}
+--bad-bg:#3d1717;--bad-ink:#ff9b9b;--sel:#efefef;--tip-bg:#efefef;--tip-ink:#191919}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif}
 main{max-width:1080px;margin:0 auto;padding:28px 20px 60px}
@@ -310,7 +449,7 @@ padding:12px 16px;margin:16px 0;font-weight:600}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 th,td{padding:8px 12px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
 th{color:var(--text2);font-weight:600;font-size:13px}
-th:first-child,td:first-child,td.l{text-align:left}
+th:first-child,td:first-child,td.l,th.l{text-align:left}
 tr:last-child td{border-bottom:0}
 td.wrap{white-space:normal;min-width:240px}
 tr.total td{font-weight:700}
@@ -318,19 +457,114 @@ td.bad{color:var(--bad-ink);font-weight:700}
 .tag{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;font-weight:700}
 .tag.check{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-bd)}
 .tag.bad{background:var(--bad-bg);color:var(--bad-ink)}
+.tag.muted{border:1px solid var(--line);color:var(--text2)}
 tr.check td{background:var(--warn-bg)}
-.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px}
 .chart{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px}
-.chart h3{font-size:14px;margin:0 0 4px}
-svg{width:100%;height:auto;display:block}
+.chart h3{font-size:14px;margin:0 0 2px}
+.chart .hint{color:var(--text2);font-size:12px;margin:0 0 6px}
+.seg{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 8px}
+.seg button{font:inherit;font-size:13px;padding:4px 12px;border-radius:99px;border:1px solid var(--line);
+background:transparent;color:var(--text2);cursor:pointer}
+.seg button:hover{color:var(--text)}
+.seg button[aria-selected=true]{background:var(--sel);border-color:var(--sel);color:var(--surface);font-weight:700}
+.seg button:focus-visible,svg .pick:focus-visible{outline:2px solid var(--series);outline-offset:2px}
+.js .pane:not(.on){display:none}
+.pane+.pane{margin-top:14px}
+.js .pane+.pane{margin-top:0}
+.nojs-title{font-size:13px;font-weight:700;margin:0}
+.js .nojs-title{display:none}
+tr[data-line]{cursor:pointer}
+tr[data-line]:hover td{background:var(--bg)}
+tr.sel td:first-child{box-shadow:inset 4px 0 var(--series);font-weight:700}
+details{margin-top:8px}
+summary{cursor:pointer;color:var(--text2);font-size:13px}
+details table th,details table td{padding:4px 8px;font-size:13px}
+svg{width:100%;height:auto;display:block;overflow:visible}
 svg text{font:12px "Malgun Gothic",system-ui,sans-serif}
-svg .axis{fill:var(--text2)} svg .val{fill:var(--text);font-weight:700} svg .val.in{fill:#fff}
+svg .axis{fill:var(--text2)} svg .xl{fill:var(--text)}
+svg .val{fill:var(--text);font-weight:700} svg .val.in{fill:#fff} svg .check .val.in{fill:#3a2a00}
 svg .grid{stroke:var(--grid)} svg .base{stroke:var(--text2)}
-svg .target{stroke:var(--text);stroke-width:2;stroke-dasharray:5 4}
-svg .bar path{fill:var(--series)} svg .bar.bad path{fill:var(--critical)}
-svg .hit{fill:transparent} svg .bar:hover path{opacity:.8}
+svg .target{stroke:var(--text);stroke-width:2;stroke-dasharray:5 4;pointer-events:none}
+svg .bar path{fill:var(--series);transition:opacity .15s} svg .bar.bad path{fill:var(--critical)}
+svg .bar.check path{fill:var(--warning)} svg .bar path.cut{fill:var(--surface)}
+svg .empty{fill:none;stroke:var(--warning);stroke-width:2;stroke-dasharray:4 3}
+svg .lg.bad{fill:var(--critical)} svg .lg.check{fill:var(--warning)}
+svg .hit{fill:transparent} svg .bar{cursor:default} svg .pick{cursor:pointer}
+svg .bar:hover path:not(.cut){opacity:.8}
+svg.picking .pick:not(.sel) path:not(.cut){opacity:.5}
+svg .pick.sel .xl{font-weight:700}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--tip-bg);color:var(--tip-ink);font-size:12.5px;
+line-height:1.45;padding:8px 10px;border-radius:8px;white-space:pre-line;max-width:320px;box-shadow:0 4px 14px rgba(0,0,0,.25);
+opacity:0;transition:opacity .1s}
+#tip.on{opacity:1}
 footer{margin-top:40px;color:var(--text2);font-size:12px}
 """
+
+JS = r"""
+(function(){
+  var d=document, tip=d.getElementById('tip');
+  // 툴팁: data-tip 내용을 그대로 보여 준다 (계산 없음)
+  d.querySelectorAll('[data-tip]').forEach(function(g){
+    var t=g.querySelector('title'); if(t) t.remove();
+    function show(x,y){tip.textContent=g.getAttribute('data-tip');tip.classList.add('on');
+      var w=tip.offsetWidth,h=tip.offsetHeight;
+      tip.style.left=Math.min(x+14,innerWidth-w-8)+'px';
+      tip.style.top=(y+14+h>innerHeight?y-h-10:y+14)+'px';}
+    g.addEventListener('pointermove',function(ev){show(ev.clientX,ev.clientY);});
+    g.addEventListener('pointerleave',function(){tip.classList.remove('on');});
+    g.addEventListener('focus',function(){var r=g.getBoundingClientRect();show(r.left+r.width/2,r.top);});
+    g.addEventListener('blur',function(){tip.classList.remove('on');});
+  });
+  // 탭 전환
+  d.querySelectorAll('.seg[data-group]').forEach(function(seg){
+    var grp=seg.getAttribute('data-group');
+    seg.querySelectorAll('button').forEach(function(b){
+      b.addEventListener('click',function(){
+        if(grp==='line'){pickLine(b.getAttribute('data-val'));return;}
+        seg.querySelectorAll('button').forEach(function(x){x.setAttribute('aria-selected',x===b);});
+        d.querySelectorAll('.pane[data-group="'+grp+'"]').forEach(function(p){
+          p.classList.toggle('on',p.getAttribute('data-val')===b.getAttribute('data-val'));});
+      });
+    });
+  });
+  // 라인 선택 → 로트 상세
+  function pickLine(ln,scroll){
+    d.querySelectorAll('.seg[data-group="line"] button').forEach(function(x){
+      x.setAttribute('aria-selected',x.getAttribute('data-val')===ln);});
+    d.querySelectorAll('.pane[data-group="line"]').forEach(function(p){
+      p.classList.toggle('on',p.getAttribute('data-val')===ln);});
+    d.querySelectorAll('[data-line]').forEach(function(el){el.classList.toggle('sel',el.getAttribute('data-line')===ln);});
+    d.querySelectorAll('svg').forEach(function(s){if(s.querySelector('.pick'))s.classList.add('picking');});
+    if(scroll) d.getElementById('lots').scrollIntoView({behavior:'smooth',block:'start'});
+  }
+  d.querySelectorAll('svg [data-line]').forEach(function(g){
+    g.addEventListener('click',function(){pickLine(g.getAttribute('data-line'));});
+    g.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();pickLine(g.getAttribute('data-line'));}});
+  });
+  d.querySelectorAll('tr[data-line]').forEach(function(tr){
+    tr.addEventListener('click',function(){pickLine(tr.getAttribute('data-line'),true);});
+  });
+  // 주소 #line=열연2라인&metric=defect_rate 로 시작 상태를 정할 수 있다
+  var h={}; decodeURIComponent(location.hash.slice(1)).split('&').forEach(function(kv){var a=kv.split('=');if(a[1])h[a[0]]=a[1];});
+  var first=d.querySelector('.seg[data-group="line"] button');
+  var lb=h.line&&d.querySelector('.seg[data-group="line"] button[data-val="'+h.line+'"]');
+  if(lb||first) pickLine((lb||first).getAttribute('data-val'));
+  var mb=h.metric&&d.querySelector('.seg[data-group="metric"] button[data-val="'+h.metric+'"]');
+  if(mb) mb.click();
+})();
+"""
+
+
+def seg(group, options, selected):
+    b = "".join(f'<button type="button" role="tab" data-val="{e(v)}" aria-selected="{"true" if v == selected else "false"}">'
+                f'{e(label)}</button>' for v, label in options)
+    return f'<div class="seg" role="tablist" data-group="{e(group)}">{b}</div>'
+
+
+def pane(group, val, title, body, on):
+    return (f'<div class="pane{" on" if on else ""}" data-group="{e(group)}" data-val="{e(val)}">'
+            f'<p class="nojs-title">{e(title)}</p>{body}</div>')
 
 
 def render(R):
@@ -340,7 +574,8 @@ def render(R):
     p = []
     p.append(f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>생산·품질 하루 현황 {e(R['day'])}</title><style>{CSS}</style></head><body><main>
+<title>생산·품질 하루 현황 {e(R['day'])}</title><style>{CSS}</style>
+<script>document.documentElement.classList.add('js')</script></head><body><main>
 <header><div><h1>생산·품질 하루 현황</h1><div class="sub">열연 1·2·3라인 · 가상 데이터</div></div>
 <div class="day">기준일 <span data-k="day">{e(R['day'])}</span></div></header>""")
 
@@ -372,7 +607,8 @@ def render(R):
         bad_d = c and a["defect_rate"] is not None and a["defect_rate"] > c["불량률관리한계(%)"]
         b = lambda x: ' class="bad"' if x else ""
         w = lambda x: "⚠ " if x else ""
-        return (f'<tr class="{cls}"><td>{e(name)}</td><td data-k="{key}.plan">{f1(a["plan"])}</td>'
+        dl = f' data-line="{e(name)}" title="클릭하면 로트 상세"' if c else ""
+        return (f'<tr class="{cls}"{dl}><td>{e(name)}</td><td data-k="{key}.plan">{f1(a["plan"])}</td>'
                 f'<td data-k="{key}.qty">{f1(a["qty"])}</td><td{b(bad_a)}>{w(bad_a)}<span data-k="{key}.ach">{f1(a["ach"])}</span>%</td>'
                 f'<td>{a["pass"]}/{a["insp"]}</td><td{b(bad_p)}>{w(bad_p)}<span data-k="{key}.pass_rate">{f1(a["pass_rate"])}</span>%</td>'
                 f'<td data-k="{key}.defect_wt">{f1(a["defect_wt"])}</td><td{b(bad_d)}>{w(bad_d)}<span data-k="{key}.defect_rate">{f1(a["defect_rate"])}</span>%</td>'
@@ -382,21 +618,74 @@ def render(R):
         p.append(row(ln, L[ln], crit[ln], f"line.{ln}"))
     p.append(row("전체", T, None, "total", "total"))
     p.append('</tbody></table></div><p class="sub">합계는 「데이터 확인 필요」 중 합계 제외 행을 뺀 값입니다. '
-             '빨간 ⚠ 표시는 관리기준 이탈입니다.</p>')
+             '빨간 ⚠ 표시는 관리기준 이탈입니다. 라인 행을 누르면 로트 상세로 이동합니다.</p>')
 
-    # 그래프
-    p.append('<h2>라인별 달성률·불량률</h2><div class="charts">')
-    p.append('<div class="chart"><h3>달성률 (%) — 높을수록 좋음</h3>'
-             + bar_chart("라인별 달성률", "ach", lines, L, crit, "목표달성률(%)", lambda v, t: v < t) + "</div>")
-    p.append('<div class="chart"><h3>불량률 (%) — 낮을수록 좋음</h3>'
-             + bar_chart("라인별 불량률", "defect_rate", lines, L, crit, "불량률관리한계(%)", lambda v, t: v > t) + "</div>")
+    # 지표 탭 + 로트 상세
+    p.append('<h2 id="lots">라인별 지표 · 로트 상세</h2><div class="charts">')
+    p.append('<div class="chart"><h3>라인별 지표</h3><p class="hint">탭으로 지표를 바꾸고, 막대를 누르면 오른쪽에 그 라인의 로트가 나옵니다.</p>')
+    p.append(seg("metric", [(m[0], m[1]) for m in METRICS], METRICS[0][0]))
+    for i, (key, name, unit, ck, worse, ref_name) in enumerate(METRICS):
+        p.append(pane("metric", key, f"{name} ({unit})",
+                      metric_chart(key, name, unit, ck, worse, ref_name, lines, L, crit), i == 0))
+    p.append("</div>")
+
+    p.append('<div class="chart"><h3>로트별 생산량 (톤)</h3><p class="hint">점선은 로트 계획량입니다. 막대에 마우스를 올리면 판정·불량·비가동이 보입니다.</p>')
+    p.append(seg("line", [(ln, ln) for ln in lines], lines[0]))
+    for i, ln in enumerate(lines):
+        rows = [r for r in R["prod"] if r["라인"] == ln]
+        p.append(pane("line", ln, f"{ln} 로트별", lot_chart(ln, rows), i == 0))
+    p.append("</div></div>")
+
+    # 로트 표 (선택한 라인)
+    for i, ln in enumerate(lines):
+        rows = [r for r in R["prod"] if r["라인"] == ln]
+        t = ['<div class="panel" style="margin-top:12px"><table><thead><tr><th>로트번호</th><th class="l">교대조·근무</th>'
+             '<th class="l">강종</th><th>계획(톤)</th><th>생산(톤)</th><th>달성률</th><th class="l">검사 판정</th>'
+             '<th>불량(톤)</th><th>비가동(분)</th><th class="l">상태</th></tr></thead><tbody>']
+        for r in rows:
+            dw = sum(num(d["불량중량(톤)"]) or 0 for d in r["_defects"])
+            state = ("".join(f'<span class="tag check">⚠ {e(f)}</span> ' for f in r["_flags"])
+                     or '<span class="tag muted">정상</span>')
+            if r["비가동(분)"] and blank(r["비가동사유"]) and r["비가동(분)"] >= crit[ln]["비가동사유필수(분)"]:
+                state += ' <span class="tag bad">⚠ 비가동사유 누락</span>'
+            verdict = r["_verdict"] or "기록 없음"
+            t.append(f'<tr class="{"check" if r["_flags"] else ""}"><td>{e(r["로트번호"])}</td>'
+                     f'<td class="l">{e(r["교대조"])} {e(r["근무"])}</td><td class="l">{e(r["강종"])}</td>'
+                     f'<td>{e(r["계획량(톤)"])}</td><td>{e(r["생산량(톤)"]) if r["생산량(톤)"] is not None else "(빈칸)"}</td>'
+                     f'<td>{f1(r["_ach"])}%</td><td class="l">{e(verdict)}</td>'
+                     f'<td>{f2(dw) if r["_defects"] else "—"}</td><td>{e(r["비가동(분)"])}</td><td class="l">{state}</td></tr>')
+        t.append("</tbody></table></div>")
+        p.append(pane("line", ln, f"{ln} 로트 표", "".join(t), i == 0))
+
+    # 새 그래프: 교대조·근무별, 불량유형별
+    p.append('<h2>교대조·불량유형</h2><div class="charts">')
+    sh = R["shift"]
+    items = [{"label": k, "value": s["qty"], "ref": s["plan"], "state": None,
+              "tip": f"{k} · 합계 포함 {s['rows']}행\n계획 {f2(s['plan'])}톤 / 생산 {f2(s['qty'])}톤\n달성률 {f1(s['ach'])}%"}
+             for k, s in sh.items()]
+    tb = "".join(f'<tr><td>{e(k)}</td><td>{s["rows"]}</td><td data-k="shift.{e(k)}.plan">{f1(s["plan"])}</td>'
+                 f'<td data-k="shift.{e(k)}.qty">{f1(s["qty"])}</td><td><span data-k="shift.{e(k)}.ach">{f1(s["ach"])}</span>%</td></tr>'
+                 for k, s in sh.items())
+    p.append('<div class="chart"><h3>교대조·근무별 생산량 (톤)</h3><p class="hint">점선은 계획량, 합계 제외 행은 빠져 있습니다.</p>'
+             + (svg_bars(items, "", "교대조·근무별 생산량", "계획량") if items else '<p class="sub">데이터 없음</p>')
+             + '<details><summary>표로 보기</summary><table><thead><tr><th>교대조·근무</th><th>행</th><th>계획(톤)</th>'
+               f'<th>생산(톤)</th><th>달성률</th></tr></thead><tbody>{tb}</tbody></table></details></div>')
+    dt = R["dtype"]
+    items = [{"label": k, "value": t["wt"], "state": None,
+              "tip": f"{k} · {t['n']}건 · {f2(t['wt'])}톤\n" + "\n".join(t["lots"])} for k, t in dt.items()]
+    tb = "".join(f'<tr><td>{e(k)}</td><td>{t["n"]}</td><td data-k="dtype.{e(k)}.wt">{f2(t["wt"])}</td>'
+                 f'<td class="l wrap">{e(", ".join(t["lots"]))}</td></tr>' for k, t in dt.items())
+    p.append('<div class="chart"><h3>불량유형별 불량중량 (톤)</h3><p class="hint">불량률에 들어간 불량만 셉니다 (기준일 생산 로트).</p>'
+             + (svg_bars(items, "", "불량유형별 불량중량") if items else '<p class="sub">불량 없음</p>')
+             + '<details><summary>표로 보기</summary><table><thead><tr><th>불량유형</th><th>건수</th><th>중량(톤)</th>'
+               f'<th class="l">로트</th></tr></thead><tbody>{tb}</tbody></table></details></div>')
     p.append("</div>")
 
     # 관리기준 이탈
     p.append(f'<h2>관리기준 이탈 <span class="tag bad">{len(R["breaches"])}건</span></h2>')
     if R["breaches"]:
-        p.append('<div class="panel"><table><thead><tr><th>라인</th><th style="text-align:left">항목</th>'
-                 '<th>실적</th><th style="text-align:left">기준</th></tr></thead><tbody>')
+        p.append('<div class="panel"><table><thead><tr><th>라인</th><th class="l">항목</th>'
+                 '<th>실적</th><th class="l">기준</th></tr></thead><tbody>')
         for ln, item, val, std in R["breaches"]:
             p.append(f'<tr><td>{e(ln)}</td><td class="l"><span class="tag bad">⚠ 이탈</span> {e(item)}</td>'
                      f'<td class="bad">{e(val)}</td><td class="l">{e(std)}</td></tr>')
@@ -407,8 +696,8 @@ def render(R):
     # 데이터 확인 필요
     p.append(f'<h2>데이터 확인 필요 <span class="tag check">⚠ {len(R["checks"])}건</span></h2>')
     if R["checks"]:
-        p.append('<div class="panel"><table><thead><tr><th>파일</th><th>엑셀 행</th><th style="text-align:left">로트번호</th>'
-                 '<th style="text-align:left">라인</th><th style="text-align:left">내용</th><th style="text-align:left">원본 값</th>'
+        p.append('<div class="panel"><table><thead><tr><th>파일</th><th>엑셀 행</th><th class="l">로트번호</th>'
+                 '<th class="l">라인</th><th class="l">내용</th><th class="l">원본 값</th>'
                  '</tr></thead><tbody>')
         for c in R["checks"]:
             p.append(f'<tr class="check"><td class="l">{e(c["src"])}</td><td>{c["row"] or "—"}</td>'
@@ -421,7 +710,8 @@ def render(R):
 
     gen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     p.append(f'<footer>생성: {gen} · python 도구/make_dashboard.py {e(R["day"])} · 입력: 생산실적·품질검사(검사결과, 강종별규격)·'
-             '불량이력·관리기준 · 지표 기준: 기준일에 생산된 로트</footer></main></body></html>')
+             '불량이력·관리기준 · 지표 기준: 기준일에 생산된 로트</footer></main>'
+             f'<div id="tip" role="tooltip"></div><script>{JS}</script></body></html>')
     return "".join(p)
 
 

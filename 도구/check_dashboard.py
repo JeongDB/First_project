@@ -59,6 +59,20 @@ def main(day):
             expect["total.defect_wt"] = dwt
         expect[f"{key}.defect_rate"] = dwt / qty * 100
 
+    # 교대조·근무별 (합계 포함 행)
+    for r in keep:
+        k = f"{r['교대조']} {r['근무']}"
+        expect[f"shift.{k}.plan"] = expect.get(f"shift.{k}.plan", 0) + r["계획량(톤)"]
+        expect[f"shift.{k}.qty"] = expect.get(f"shift.{k}.qty", 0) + r["생산량(톤)"]
+    for k in [k[6:-5] for k in list(expect) if k.startswith("shift.") and k.endswith(".plan")]:
+        expect[f"shift.{k}.ach"] = expect[f"shift.{k}.qty"] / expect[f"shift.{k}.plan"] * 100
+    # 불량유형별 (합계 포함 로트, 소수 둘째 자리)
+    klots = {r["로트번호"] for r in keep}
+    dtype = {}
+    for d in dfx:
+        if d["로트번호"] in klots:
+            dtype[d["불량유형"]] = dtype.get(d["불량유형"], 0) + d["불량중량(톤)"]
+
     page = HTML.read_text(encoding="utf-8")
     shown = dict(re.findall(r'data-k="([^"]+)">([^<]+)<', page))
 
@@ -70,6 +84,11 @@ def main(day):
         ok = got == want
         fails += not ok
         print(f"{k:<28}{want:>12}{got:>12}  {'OK' if ok else '불일치'}")
+    for k, v in dtype.items():
+        want, got = f"{v:,.2f}", shown.get(f"dtype.{k}.wt", "(없음)")
+        ok = want == got
+        fails += not ok
+        print(f"{'dtype.' + k + '.wt':<28}{want:>12}{got:>12}  {'OK' if ok else '불일치'}")
     if shown.get("day") != day:
         fails += 1
         print("기준일 불일치:", shown.get("day"))
@@ -84,6 +103,16 @@ def main(day):
         n = len(re.findall(rf'{lot}</td><td class="l">[^<]*</td><td class="l"><span class="tag check">⚠ 데이터 확인 필요', page))
         print(f"이상값 표시 {lot}: {n}행", "OK" if n else "없음")
         fails += not n
+
+    # 인터랙티브 구성 검사: 지표 탭 5개, 라인마다 로트 그래프·표 패널
+    lines = sorted({r["라인"] for r in prod})
+    n_tab = len(re.findall(r'class="pane[^"]*" data-group="metric"', page))
+    print(f"지표 탭 패널: {n_tab}개", "OK" if n_tab == 5 else "부족")
+    fails += n_tab != 5
+    for ln in lines:
+        n = len(re.findall(rf'class="pane[^"]*" data-group="line" data-val="{ln}"', page))
+        print(f"로트 상세 패널 {ln}: {n}개", "OK" if n == 2 else "부족")
+        fails += n != 2
 
     print("검산 결과:", "통과 (불일치 0건)" if not fails else f"실패 {fails}건")
     return fails
