@@ -3,7 +3,7 @@
 마지막 갱신: 2026-12-14
 
 ## 현재 단계
-**6단계 GitHub Pages 공개 — 저장소 push 완료, Pages 설정 전**
+**전체 6단계 완료** — 공개 URL: https://jeongdb.github.io/First_project/
 
 | 단계 | 상태 |
 |---|---|
@@ -12,7 +12,7 @@
 | 3. HTML 생성 | 완료 |
 | 4. 검산 | 완료 (불일치 0건) |
 | 5. git 초기화·첫 커밋 | 완료 (로컬, 브랜치 main) |
-| 6. GitHub Pages 공개 | 진행 중 — 저장소 생성·push 완료, Pages 설정 전 |
+| 6. GitHub Pages 공개 | 완료 (main /docs, HTTP 200 확인) |
 
 ## 결정 기록 (2026-12-14, 사용자: "차주계획 제외, 나머지 알아서")
 1. 차주계획_위험.xlsx: 사용하지 않음
@@ -31,6 +31,7 @@
 
 - 2026-12-14: `.gitignore`에 .env·키 파일 패턴 추가, 비밀값 점검(없음)
 - 2026-12-14: gh 로그인(JeongDB), 공개 저장소 https://github.com/JeongDB/First_project 생성·push
+- 2026-12-14: GitHub Pages 설정(main, /docs) → 빌드 성공, 공개 URL에서 수치(생산 374.5톤, 데이터 확인 필요 7건) 확인
 
 ## 2026-11-24 결과 요약 (파이썬 계산값)
 - 생산 374.5톤 / 계획 386.9톤, 달성률 96.8%, 합격률 100.0% (17/17), 불량률 1.9% (7.1톤)
@@ -44,4 +45,5 @@
 - 없음 (가상 데이터 여부: 사용자가 공개 저장소 선택으로 확인)
 
 ## 다음 할 일
-- GitHub Pages 설정 (main 브랜치, /docs) → 공개 URL 확인
+- 새 기준일: `python 도구/make_dashboard.py YYYY-MM-DD` → `python 도구/check_dashboard.py YYYY-MM-DD` → 커밋·push
+- HR2611-0422 원본 판정 확인 (참고 항목)
