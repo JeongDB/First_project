@@ -10,6 +10,7 @@
 # 파이썬 부산물
 __pycache__/
 *.pyc
+.venv/
 
 # 비밀값 파일
 .env
